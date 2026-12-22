@@ -49,7 +49,7 @@ fun AboutScreen(
         "Formats" to formats,
         "Engine" to "Media3 + FFmpeg",
         "Android" to "API ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})",
-        "Version" to "1.0.0"
+        "Version" to "1.0.1"
     )
 
     Column(

@@ -1,11 +1,14 @@
 package com.clickpod.player
 
+import com.clickpod.player.audio.FlacHeaderHelper
 import com.clickpod.player.data.LyricsParser
+import com.clickpod.player.data.RecordingFilter
 import com.clickpod.player.model.AudioFormatHelper
 import com.clickpod.player.model.WheelButton
 import com.clickpod.player.ui.components.WheelMath
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -63,5 +66,76 @@ class ClickPodUnitTests {
         """.trimIndent()
         val expected = "Hello old friend\nSpinning the click wheel"
         assertEquals(expected, LyricsParser.stripLrcTimestamps(raw))
+    }
+
+    @Test
+    fun recordingFilter_catchesOemCallAndVoiceRecordings_keepsRealMusic() {
+        // Recordings across OEMs and Android 12+ flag
+        assertTrue(RecordingFilter.isCallOrVoiceRecording(true, "Music/", null, "Music", "Album", "track.m4a"))
+        assertTrue(RecordingFilter.isCallOrVoiceRecording(false, "Recordings/Call recordings/", null, "Call recordings", "Call recordings", "Mom.m4a"))
+        assertTrue(RecordingFilter.isCallOrVoiceRecording(false, "MIUI/sound_recorder/call_rec/", null, "call_rec", "call_rec", "001.mp3"))
+        assertTrue(RecordingFilter.isCallOrVoiceRecording(false, "Voice Recorder/", null, "Voice Recorder", "Voice Recorder", "memo.m4a"))
+        assertTrue(RecordingFilter.isCallOrVoiceRecording(false, "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Voice Notes/202651/", null, "202651", "202651", "PTT-20261222-WA0001.opus"))
+        assertTrue(RecordingFilter.isCallOrVoiceRecording(false, null, "/storage/emulated/0/Music/REC_20261222_1020.wav", "Music", "Music", "REC_20261222_1020.wav"))
+
+        // Real songs must NOT be filtered
+        assertFalse(RecordingFilter.isCallOrVoiceRecording(false, "Download/", "/storage/emulated/0/Download/GOLDKID$ - Interlinked.flac", "Download", "Download", "GOLDKID$ - Interlinked.flac"))
+        assertFalse(RecordingFilter.isCallOrVoiceRecording(false, "Music/Pop/", null, "Pop", "Kiss", "Call Me Maybe.mp3"))
+        assertFalse(RecordingFilter.isCallOrVoiceRecording(false, "Music/Indie/", null, "Indie", "Live", "Recording Session.flac"))
+        assertFalse(RecordingFilter.isCallOrVoiceRecording(false, "Music/", null, "Music", "Vinyl", "Record Store Day.mp3"))
+
+        // System alerts always filtered
+        assertTrue(RecordingFilter.isSystemAlertSound(false, true, false, "Music/", null))
+        assertTrue(RecordingFilter.isSystemAlertSound(false, false, false, "Ringtones/", null))
+    }
+
+    @Test
+    fun flacHeaderHelper_parsesPatchesAndEstimatesTotalSamples() {
+        // Synthesize minimal 42-byte fLaC + STREAMINFO: 44100 Hz, 2 ch, 16-bit, fixed blockSize 4096, totalSamples = 0
+        val header = ByteArray(42)
+        header[0] = 'f'.code.toByte(); header[1] = 'L'.code.toByte()
+        header[2] = 'a'.code.toByte(); header[3] = 'C'.code.toByte()
+        header[4] = 0x80.toByte() // last=1, type=0 (STREAMINFO)
+        header[7] = 34 // length = 34
+        // minBlockSize = 4096 (0x1000), maxBlockSize = 4096 (0x1000)
+        header[8] = 0x10; header[9] = 0x00
+        header[10] = 0x10; header[11] = 0x00
+        // 44100 = 0x0AC44 -> bytes 18..20 = 0x0A, 0xC4, 0x4_ ; ch-1=1 (001) ; bps-1=15 (01111)
+        // byte20 = 0x40 | (1 << 1) | 0 = 0x42
+        // byte21 = (15 << 4) | 0 = 0xF0
+        header[18] = 0x0A
+        header[19] = 0xC4.toByte()
+        header[20] = 0x42
+        header[21] = 0xF0.toByte()
+
+        val info = FlacHeaderHelper.parseStreamInfo(header)
+        assertNotNull(info)
+        assertEquals(44100, info!!.sampleRate)
+        assertEquals(2, info.channels)
+        assertEquals(16, info.bitsPerSample)
+        assertEquals(0L, info.totalSamples)
+        assertTrue(info.isFixedBlockSize)
+
+        // Patch totalSamples to 7_938_000 (180 seconds at 44100 Hz) and verify round-trip
+        val patched = FlacHeaderHelper.buildPatchedTotalSampleBytes(header[21], 7_938_000L)
+        System.arraycopy(patched, 0, header, 21, 5)
+        val roundTrip = FlacHeaderHelper.parseStreamInfo(header)
+        assertNotNull(roundTrip)
+        assertEquals(16, roundTrip!!.bitsPerSample)
+        assertEquals(7_938_000L, roundTrip.totalSamples)
+
+        // Synthesize a valid fixed-blocksize FLAC frame header at frame #100 (4096 samples/frame -> 101*4096 = 413696 samples)
+        // Sync: FF F8 | blockSize=4096 (0xC) + sr=44100 (0x9) => 0xC9 | stereo (0x1) + 16-bit (0x4) + res=0 => 0x18
+        // UTF-8 coded frame #100 = 0x64
+        val tail = ByteArray(16)
+        tail[3] = 0xFF.toByte()
+        tail[4] = 0xF8.toByte()
+        tail[5] = 0xC9.toByte()
+        tail[6] = 0x18
+        tail[7] = 0x64
+        tail[8] = FlacHeaderHelper.crc8(tail, 3, 8).toByte()
+
+        val estimated = FlacHeaderHelper.estimateTotalSamplesFromTail(info, tail)
+        assertEquals(413_696L, estimated)
     }
 }

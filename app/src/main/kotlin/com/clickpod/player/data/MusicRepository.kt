@@ -26,13 +26,14 @@ class MusicRepository(private val context: Context) {
 
     suspend fun scanLibrary(
         safFolderUris: List<String>,
-        metaMap: Map<String, UserSongMeta>
+        metaMap: Map<String, UserSongMeta>,
+        includeRecordings: Boolean = false
     ): List<Song> = withContext(Dispatchers.IO) {
         val seenUris = HashSet<String>()
         val result = ArrayList<Song>()
 
         // 1. MediaStore broad scan
-        result += queryMediaStore(seenUris, metaMap)
+        result += queryMediaStore(seenUris, metaMap, includeRecordings)
 
         // 2. Optional user-added SAF folders (for FLAC/WAV/WMA stored outside indexed media dirs)
         safFolderUris.forEach { treeUriString ->
@@ -47,7 +48,8 @@ class MusicRepository(private val context: Context) {
 
     private fun queryMediaStore(
         seenUris: MutableSet<String>,
-        metaMap: Map<String, UserSongMeta>
+        metaMap: Map<String, UserSongMeta>,
+        includeRecordings: Boolean
     ): List<Song> {
         val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
@@ -69,13 +71,22 @@ class MusicRepository(private val context: Context) {
             add(MediaStore.Audio.Media.SIZE)
             add(MediaStore.Audio.Media.MIME_TYPE)
             add(MediaStore.Audio.Media.IS_MUSIC)
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-                @Suppress("DEPRECATION")
-                add(MediaStore.Audio.Media.DATA)
+            add(MediaStore.Audio.Media.IS_RINGTONE)
+            add(MediaStore.Audio.Media.IS_NOTIFICATION)
+            add(MediaStore.Audio.Media.IS_ALARM)
+            // Keep DATA for OEM recording folder detection across Android 8–17 (read-only)
+            @Suppress("DEPRECATION")
+            add(MediaStore.Audio.Media.DATA)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(MediaStore.Audio.Media.RELATIVE_PATH)
+                add(MediaStore.Audio.Media.BUCKET_DISPLAY_NAME)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 add(MediaStore.Audio.Media.GENRE)
                 add(MediaStore.Audio.Media.BITRATE)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(MediaStore.Audio.Media.IS_RECORDING)
             }
         }.toTypedArray()
 
@@ -101,27 +112,61 @@ class MusicRepository(private val context: Context) {
                 val sizeCol = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE)
                 val mimeCol = cursor.getColumnIndex(MediaStore.Audio.Media.MIME_TYPE)
                 val isMusicCol = cursor.getColumnIndex(MediaStore.Audio.Media.IS_MUSIC)
+                val isRingtoneCol = cursor.getColumnIndex(MediaStore.Audio.Media.IS_RINGTONE)
+                val isNotificationCol = cursor.getColumnIndex(MediaStore.Audio.Media.IS_NOTIFICATION)
+                val isAlarmCol = cursor.getColumnIndex(MediaStore.Audio.Media.IS_ALARM)
                 @Suppress("DEPRECATION")
                 val dataCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+                val relPathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cursor.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
+                } else -1
+                val bucketCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cursor.getColumnIndex(MediaStore.Audio.Media.BUCKET_DISPLAY_NAME)
+                } else -1
                 val genreCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     cursor.getColumnIndex(MediaStore.Audio.Media.GENRE)
                 } else -1
                 val bitrateCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     cursor.getColumnIndex(MediaStore.Audio.Media.BITRATE)
                 } else -1
+                val isRecordingCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    cursor.getColumnIndex(MediaStore.Audio.Media.IS_RECORDING)
+                } else -1
 
                 while (cursor.moveToNext()) {
                     val displayName = if (displayCol >= 0) cursor.getString(displayCol) else null
                     val mimeType = if (mimeCol >= 0) cursor.getString(mimeCol) else null
                     val isMusic = if (isMusicCol >= 0) cursor.getInt(isMusicCol) != 0 else false
+                    val isRingtone = if (isRingtoneCol >= 0) cursor.getInt(isRingtoneCol) != 0 else false
+                    val isNotification = if (isNotificationCol >= 0) cursor.getInt(isNotificationCol) != 0 else false
+                    val isAlarm = if (isAlarmCol >= 0) cursor.getInt(isAlarmCol) != 0 else false
+                    val isRecordingFlag = if (isRecordingCol >= 0) cursor.getInt(isRecordingCol) != 0 else false
                     val durationMs = cursor.getLong(durationCol).coerceAtLeast(0L)
                     val path = if (dataCol >= 0) cursor.getString(dataCol) else null
+                    val relPath = if (relPathCol >= 0) cursor.getString(relPathCol) else null
+                    val bucketName = if (bucketCol >= 0) cursor.getString(bucketCol) else null
+                    val rawAlbum = cursor.getString(albumCol)?.trim()
 
-                    // Accept music OR any supported audio extension (skips tiny <1s UI clicks unless FLAC/WAV/music)
+                    // Accept music OR any supported audio extension (skips tiny <3s UI clicks)
                     val supported = AudioFormatHelper.isSupportedAudio(mimeType, displayName ?: path)
                     if (!supported) continue
                     if (!isMusic && durationMs in 1L..2_999L) continue
-                    if (isRingtoneOrNotificationPath(path)) continue
+                    if (RecordingFilter.isSystemAlertSound(isRingtone, isNotification, isAlarm, relPath, path)) {
+                        continue
+                    }
+
+                    // Filter call & phone audio recordings unless Settings -> Recordings is turned On
+                    if (!includeRecordings && RecordingFilter.isCallOrVoiceRecording(
+                            isRecordingFlag = isRecordingFlag,
+                            relativePath = relPath,
+                            fullPath = path,
+                            bucketName = bucketName,
+                            albumName = rawAlbum,
+                            displayName = displayName
+                        )
+                    ) {
+                        continue
+                    }
 
                     val id = cursor.getLong(idCol)
                     val contentUri = ContentUris.withAppendedId(collection, id).toString()
@@ -136,8 +181,7 @@ class MusicRepository(private val context: Context) {
 
                     val artist = cursor.getString(artistCol)?.trim()
                         ?.takeIf { it.isNotBlank() && it != "<unknown>" } ?: "Unknown Artist"
-                    val album = cursor.getString(albumCol)?.trim()
-                        ?.takeIf { it.isNotBlank() && it != "<unknown>" } ?: "Unknown Album"
+                    val album = rawAlbum?.takeIf { it.isNotBlank() && it != "<unknown>" } ?: "Unknown Album"
                     val albumId = cursor.getLong(albumIdCol)
                     val trackRaw = if (trackCol >= 0) cursor.getInt(trackCol) else 0
                     val trackNumber = if (trackRaw >= 1000) trackRaw % 1000 else trackRaw
@@ -300,15 +344,6 @@ class MusicRepository(private val context: Context) {
             albumArtUri = uri.toString(), // Coil/fallback or MediaMetadataRetriever handles it
             filePath = null
         )
-    }
-
-    private fun isRingtoneOrNotificationPath(path: String?): Boolean {
-        if (path.isNullOrBlank()) return false
-        val lower = path.lowercase()
-        return lower.contains("/ringtones/") ||
-            lower.contains("/notifications/") ||
-            lower.contains("/alarms/") ||
-            lower.contains("/ui/")
     }
 
     companion object {

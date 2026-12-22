@@ -1,10 +1,12 @@
 package com.clickpod.player.viewmodel
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.clickpod.player.audio.AudioEffectsBridge
 import com.clickpod.player.audio.ClickFeedback
+import com.clickpod.player.audio.FlacHeaderHelper
 import com.clickpod.player.audio.PlayerController
 import com.clickpod.player.data.LyricsParser
 import com.clickpod.player.data.MusicRepository
@@ -166,7 +168,11 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(isScanning = true) }
             val latest = store.getSnapshot()
             cachedMeta = latest.songMeta
-            val songs = repository.scanLibrary(latest.settings.safFolderUris, latest.songMeta)
+            val songs = repository.scanLibrary(
+                safFolderUris = latest.settings.safFolderUris,
+                metaMap = latest.songMeta,
+                includeRecordings = latest.settings.showRecordings
+            )
             val albums = MusicRepository.buildAlbums(songs)
             val artists = MusicRepository.buildArtists(albums, songs)
             val genres = MusicRepository.buildGenres(songs)
@@ -296,7 +302,10 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
             seekHoldCount > 5 -> 5_000L
             else -> 2_500L
         }
-        playerController.seekBy(direction * magnitudeMs)
+        val ok = playerController.seekBy(direction * magnitudeMs)
+        if (!ok && seekHoldCount == 1) {
+            showToast("Cannot seek this audio file")
+        }
     }
 
     fun onSeekHoldEnd() {
@@ -360,7 +369,9 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
             }
             NowPlayingWheelMode.SCRUB -> {
                 val scrubMs = (steps * 2_500L)
-                playerController.seekBy(scrubMs)
+                if (!playerController.seekBy(scrubMs)) {
+                    showToast("Cannot seek this audio file")
+                }
             }
             NowPlayingWheelMode.RATING -> {
                 val delta = if (steps > 0) 1 else -1
@@ -498,38 +509,63 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private enum class SettingsRowId {
+        THEME,
+        ACCENT,
+        LAYOUT,
+        CLICKER,
+        HAPTICS,
+        WHEEL_SPEED,
+        EQ,
+        SHUFFLE,
+        REPEAT,
+        SLEEP_TIMER,
+        BACKLIGHT,
+        RECORDINGS,
+        ADD_FOLDER,
+        RESCAN,
+        ABOUT
+    }
+
     private fun activateSettingsRow(index: Int) {
         val settings = _uiState.value.settings
-        when (index) {
-            0 -> updateSetting { it.copy(themeMode = nextEnum(settings.themeMode)) }
-            1 -> updateSetting { it.copy(accentColor = nextEnum(settings.accentColor)) }
-            2 -> updateSetting { it.copy(layoutMode = nextEnum(settings.layoutMode)) }
-            3 -> updateSetting { it.copy(clickerMode = nextEnum(settings.clickerMode)) }
-            4 -> updateSetting { it.copy(hapticsEnabled = !settings.hapticsEnabled) }
-            5 -> updateSetting { it.copy(wheelSpeed = nextEnum(settings.wheelSpeed)) }
-            6 -> {
+        val rowId = SettingsRowId.entries.getOrNull(index) ?: return
+        when (rowId) {
+            SettingsRowId.THEME -> updateSetting { it.copy(themeMode = nextEnum(settings.themeMode)) }
+            SettingsRowId.ACCENT -> updateSetting { it.copy(accentColor = nextEnum(settings.accentColor)) }
+            SettingsRowId.LAYOUT -> updateSetting { it.copy(layoutMode = nextEnum(settings.layoutMode)) }
+            SettingsRowId.CLICKER -> updateSetting { it.copy(clickerMode = nextEnum(settings.clickerMode)) }
+            SettingsRowId.HAPTICS -> updateSetting { it.copy(hapticsEnabled = !settings.hapticsEnabled) }
+            SettingsRowId.WHEEL_SPEED -> updateSetting { it.copy(wheelSpeed = nextEnum(settings.wheelSpeed)) }
+            SettingsRowId.EQ -> {
                 val nextEq = nextEnum(settings.eqPreset)
                 updateSetting { it.copy(eqPreset = nextEq) }
                 AudioEffectsBridge.applyPreset(nextEq)
             }
-            7 -> {
+            SettingsRowId.SHUFFLE -> {
                 val nextShuffle = !settings.shuffleEnabled
                 updateSetting { it.copy(shuffleEnabled = nextShuffle) }
                 playerController.setShuffle(nextShuffle)
             }
-            8 -> {
+            SettingsRowId.REPEAT -> {
                 val nextRepeat = nextEnum(settings.repeatMode)
                 updateSetting { it.copy(repeatMode = nextRepeat) }
                 playerController.setRepeatMode(nextRepeat)
             }
-            9 -> cycleSleepTimer()
-            10 -> updateSetting { it.copy(backlightLevel = nextEnum(settings.backlightLevel)) }
-            11 -> pendingFolderPicker?.invoke()
-            12 -> {
+            SettingsRowId.SLEEP_TIMER -> cycleSleepTimer()
+            SettingsRowId.BACKLIGHT -> updateSetting { it.copy(backlightLevel = nextEnum(settings.backlightLevel)) }
+            SettingsRowId.RECORDINGS -> {
+                val nextShow = !settings.showRecordings
+                updateSetting { it.copy(showRecordings = nextShow) }
+                scanLibrary()
+                showToast(if (nextShow) "Recordings: Shown" else "Recordings: Hidden")
+            }
+            SettingsRowId.ADD_FOLDER -> pendingFolderPicker?.invoke()
+            SettingsRowId.RESCAN -> {
                 scanLibrary()
                 showToast("Rescanning Library…")
             }
-            13 -> pushDestination(PodDestination.About)
+            SettingsRowId.ABOUT -> pushDestination(PodDestination.About)
         }
     }
 
@@ -618,6 +654,29 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         loadLyricsFor(song)
+        if (song.durationMs <= 0L) {
+            viewModelScope.launch {
+                val resolvedMs = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    FlacHeaderHelper.resolveBestDurationMs(appContext, Uri.parse(song.contentUri))
+                }
+                if (resolvedMs > 0L) {
+                    val fixedSong = song.copy(durationMs = resolvedMs)
+                    playerController.setResolvedDuration(song.contentUri, resolvedMs)
+                    playerController.updateQueueSong(fixedSong)
+                    _uiState.update { state ->
+                        state.copy(
+                            songs = state.songs.map { if (it.contentUri == song.contentUri) fixedSong else it },
+                            playback = if (state.playback.currentSong?.contentUri == song.contentUri) {
+                                state.playback.copy(
+                                    currentSong = fixedSong,
+                                    durationMs = if (state.playback.durationMs > 0L) state.playback.durationMs else resolvedMs
+                                )
+                            } else state.playback
+                        )
+                    }
+                }
+            }
+        }
         viewModelScope.launch {
             store.recordPlay(song.contentUri)
             val updatedSong = song.copy(
@@ -834,6 +893,7 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
             MenuRowItem("Repeat", trailingValue = s.repeatMode.label, showChevron = false, action = MenuRowAction.OPEN_SETTINGS),
             MenuRowItem("Sleep Timer", trailingValue = sleepLabel, showChevron = false, action = MenuRowAction.OPEN_SETTINGS),
             MenuRowItem("Backlight", trailingValue = s.backlightLevel.label, showChevron = false, action = MenuRowAction.OPEN_SETTINGS),
+            MenuRowItem("Recordings", trailingValue = if (s.showRecordings) "On" else "Off", showChevron = false, action = MenuRowAction.OPEN_SETTINGS),
             MenuRowItem("Add Music Folder", showChevron = true, action = MenuRowAction.OPEN_SETTINGS),
             MenuRowItem("Rescan Library", showChevron = true, action = MenuRowAction.OPEN_SETTINGS),
             MenuRowItem("About", showChevron = true, action = MenuRowAction.OPEN_SETTINGS)

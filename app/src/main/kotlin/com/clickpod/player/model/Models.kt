@@ -152,6 +152,7 @@ data class PodSettings(
     val shuffleEnabled: Boolean = false,
     val repeatMode: PodRepeatMode = PodRepeatMode.OFF,
     val backlightLevel: BacklightLevel = BacklightLevel.HIGH,
+    val showRecordings: Boolean = false,
     val safFolderUris: List<String> = emptyList()
 )
 

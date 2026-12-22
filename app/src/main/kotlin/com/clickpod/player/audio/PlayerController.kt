@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.media.AudioManager
 import android.net.Uri
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
@@ -29,6 +30,7 @@ class PlayerController(
     private var controller: MediaController? = null
     private var currentQueue: List<Song> = emptyList()
     private var lastReportedSongUri: String? = null
+    private val resolvedDurations = HashMap<String, Long>()
 
     private val listener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
@@ -51,6 +53,13 @@ class PlayerController(
             val mc = future.await()
             controller = mc
             mc.addListener(listener)
+            onPlaybackEvent()
+        }
+    }
+
+    fun setResolvedDuration(contentUri: String, durationMs: Long) {
+        if (durationMs > 0L) {
+            resolvedDurations[contentUri] = durationMs
             onPlaybackEvent()
         }
     }
@@ -117,12 +126,31 @@ class PlayerController(
         }
     }
 
-    fun seekBy(deltaMs: Long) {
-        val mc = controller ?: return
-        val duration = mc.duration.takeIf { it > 0L } ?: return
-        val target = (mc.currentPosition + deltaMs).coerceIn(0L, duration)
+    /**
+     * Seeks forward/backward by [deltaMs]. Returns true if seeking is supported for the active track.
+     */
+    fun seekBy(deltaMs: Long): Boolean {
+        val mc = controller ?: return false
+        val activeUri = mc.currentMediaItem?.mediaId
+        val activeSong = activeUri?.let { id -> currentQueue.firstOrNull { it.contentUri == id } }
+        val mcDuration = validDurationOrNull(mc.duration)
+        val fallbackDuration = activeUri?.let { validDurationOrNull(resolvedDurations[it] ?: 0L) }
+            ?: activeSong?.let { validDurationOrNull(it.durationMs) }
+        val effectiveDuration = mcDuration ?: fallbackDuration
+
+        if (!mc.isCurrentMediaItemSeekable && effectiveDuration == null) {
+            return false
+        }
+
+        val currentPos = mc.currentPosition.coerceAtLeast(0L)
+        val target = if (effectiveDuration != null) {
+            (currentPos + deltaMs).coerceIn(0L, effectiveDuration)
+        } else {
+            (currentPos + deltaMs).coerceAtLeast(0L)
+        }
         mc.seekTo(target)
         onPlaybackEvent()
+        return mc.isCurrentMediaItemSeekable || mcDuration != null
     }
 
     fun setShuffle(enabled: Boolean) {
@@ -156,12 +184,15 @@ class PlayerController(
         val activeId = mc?.currentMediaItem?.mediaId
         val songIndex = if (activeId != null) currentQueue.indexOfFirst { it.contentUri == activeId } else -1
         val currentSong = if (songIndex >= 0) currentQueue[songIndex] else null
+        val mcDur = validDurationOrNull(mc?.duration ?: 0L)
+        val resolvedDur = activeId?.let { validDurationOrNull(resolvedDurations[it] ?: 0L) }
+        val songDur = currentSong?.let { validDurationOrNull(it.durationMs) }
         return ControllerSnapshot(
             currentSong = currentSong,
             queueIndex = songIndex,
             isPlaying = mc?.isPlaying == true,
             positionMs = mc?.currentPosition?.coerceAtLeast(0L) ?: 0L,
-            durationMs = (mc?.duration?.takeIf { it > 0L } ?: currentSong?.durationMs ?: 0L),
+            durationMs = mcDur ?: resolvedDur ?: songDur ?: 0L,
             volumeFraction = getVolumeFraction()
         )
     }
@@ -176,6 +207,9 @@ class PlayerController(
         controllerFuture = null
         controller = null
     }
+
+    private fun validDurationOrNull(raw: Long): Long? =
+        if (raw > 0L && raw != C.TIME_UNSET) raw else null
 
     private fun Song.toMediaItem(): MediaItem {
         val metadata = MediaMetadata.Builder()

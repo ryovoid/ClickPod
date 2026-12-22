@@ -83,9 +83,13 @@ fun NowPlayingScreen(
         return
     }
 
-    val duration = playback.durationMs.coerceAtLeast(1L)
-    val progress = (playback.positionMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
-    val remaining = (duration - playback.positionMs).coerceAtLeast(0L)
+    val hasKnownDuration = playback.durationMs > 0L
+    val progress = if (hasKnownDuration) {
+        (playback.positionMs.toFloat() / playback.durationMs.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+    val remaining = if (hasKnownDuration) {
+        (playback.durationMs - playback.positionMs).coerceAtLeast(0L)
+    } else -1L
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(
@@ -398,7 +402,7 @@ private fun ProgressBarSection(
                 fontWeight = FontWeight.SemiBold
             )
             Text(
-                text = "-${AudioFormatHelper.formatDuration(remainingMs)}",
+                text = if (remainingMs >= 0L) "-${AudioFormatHelper.formatDuration(remainingMs)}" else "--:--",
                 color = palette.primaryText,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.SemiBold
