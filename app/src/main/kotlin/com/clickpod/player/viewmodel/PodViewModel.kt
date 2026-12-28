@@ -1,7 +1,10 @@
 package com.clickpod.player.viewmodel
 
 import android.app.Application
+import android.database.ContentObserver
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.clickpod.player.audio.AudioEffectsBridge
@@ -10,6 +13,9 @@ import com.clickpod.player.audio.FlacHeaderHelper
 import com.clickpod.player.audio.PlayerController
 import com.clickpod.player.data.LyricsParser
 import com.clickpod.player.data.MusicRepository
+import com.clickpod.player.data.SearchEngine
+import com.clickpod.player.data.SearchResultItem
+import com.clickpod.player.data.SearchResultType
 import com.clickpod.player.data.UserLibraryStore
 import com.clickpod.player.model.BacklightLevel
 import com.clickpod.player.model.ClickerMode
@@ -25,6 +31,8 @@ import com.clickpod.player.model.PodRepeatMode
 import com.clickpod.player.model.PodSettings
 import com.clickpod.player.model.PodThemeMode
 import com.clickpod.player.model.PodUiState
+import com.clickpod.player.model.SearchFocus
+import com.clickpod.player.model.SearchMode
 import com.clickpod.player.model.SleepTimerOption
 import com.clickpod.player.model.Song
 import com.clickpod.player.model.WheelButton
@@ -55,13 +63,29 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
 
     private var cachedMeta = emptyMap<String, com.clickpod.player.model.UserSongMeta>()
     private var fastScrollJob: Job? = null
+    private var letterHintJob: Job? = null
     private var volumeOverlayJob: Job? = null
     private var toastJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var seekHoldCount = 0
     private var lyricsJob: Job? = null
+    private var scanJob: Job? = null
+    private var observerDebounceJob: Job? = null
+    private var autoPollJob: Job? = null
+    private var pendingRescan = false
+    private var pendingRescanSilent = true
+    private var hasCompletedInitialScan = false
+    private var lastMediaSignature: MusicRepository.MediaStoreSignature? = null
+    private var isForegroundActive = false
+    private var mediaObserverRegistered = false
     private var pendingPermissionRequest: (() -> Unit)? = null
     private var pendingFolderPicker: (() -> Unit)? = null
+
+    private val mediaStoreObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean, uri: Uri?) {
+            scheduleSilentRescan(debounceMs = MEDIA_OBSERVER_DEBOUNCE_MS)
+        }
+    }
 
     init {
         viewModelScope.launch {
@@ -122,8 +146,76 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
     fun updateAudioPermission(granted: Boolean) {
         val wasGranted = _uiState.value.hasAudioPermission
         _uiState.update { it.copy(hasAudioPermission = granted) }
-        if (granted && !wasGranted) {
-            scanLibrary()
+        if (granted) {
+            registerMediaObserver()
+            if (isForegroundActive) startForegroundLibraryPoll()
+            if (!wasGranted) {
+                scanLibrary()
+            }
+        } else {
+            unregisterMediaObserver()
+            stopForegroundLibraryPoll()
+        }
+    }
+
+    fun setForegroundActive(active: Boolean) {
+        isForegroundActive = active
+        if (active && _uiState.value.hasAudioPermission) {
+            registerMediaObserver()
+            startForegroundLibraryPoll()
+            if (hasCompletedInitialScan) {
+                scheduleSilentRescan(debounceMs = 400L)
+            }
+        } else {
+            stopForegroundLibraryPoll()
+        }
+    }
+
+    private fun registerMediaObserver() {
+        if (mediaObserverRegistered) return
+        runCatching {
+            appContext.contentResolver.registerContentObserver(
+                MusicRepository.audioCollectionUri(),
+                true,
+                mediaStoreObserver
+            )
+            mediaObserverRegistered = true
+        }
+    }
+
+    private fun unregisterMediaObserver() {
+        if (!mediaObserverRegistered) return
+        runCatching {
+            appContext.contentResolver.unregisterContentObserver(mediaStoreObserver)
+        }
+        mediaObserverRegistered = false
+    }
+
+    private fun startForegroundLibraryPoll() {
+        if (autoPollJob?.isActive == true) return
+        autoPollJob = viewModelScope.launch {
+            while (isForegroundActive && _uiState.value.hasAudioPermission) {
+                delay(AUTO_POLL_INTERVAL_MS)
+                if (!hasCompletedInitialScan) continue
+                val currentSig = repository.computeMediaStoreSignature()
+                if (lastMediaSignature != null && currentSig != lastMediaSignature) {
+                    scanLibrary(silent = true)
+                }
+            }
+        }
+    }
+
+    private fun stopForegroundLibraryPoll() {
+        autoPollJob?.cancel()
+        autoPollJob = null
+    }
+
+    private fun scheduleSilentRescan(debounceMs: Long) {
+        if (!_uiState.value.hasAudioPermission) return
+        observerDebounceJob?.cancel()
+        observerDebounceJob = viewModelScope.launch {
+            delay(debounceMs)
+            scanLibrary(silent = true)
         }
     }
 
@@ -163,29 +255,61 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun scanLibrary() {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isScanning = true) }
+    fun scanLibrary(silent: Boolean = false) {
+        if (scanJob?.isActive == true) {
+            pendingRescan = true
+            pendingRescanSilent = pendingRescanSilent && silent
+            return
+        }
+        scanJob = viewModelScope.launch {
+            if (!silent) {
+                _uiState.update { it.copy(isScanning = true) }
+            }
             val latest = store.getSnapshot()
             cachedMeta = latest.songMeta
+            val signature = repository.computeMediaStoreSignature()
             val songs = repository.scanLibrary(
                 safFolderUris = latest.settings.safFolderUris,
                 metaMap = latest.songMeta,
                 includeRecordings = latest.settings.showRecordings
             )
-            val albums = MusicRepository.buildAlbums(songs)
-            val artists = MusicRepository.buildArtists(albums, songs)
-            val genres = MusicRepository.buildGenres(songs)
-            _uiState.update { state ->
-                val clampedCover = state.coverFlowIndex.coerceIn(0, (albums.size - 1).coerceAtLeast(0))
-                state.copy(
-                    isScanning = false,
-                    songs = songs,
-                    albums = albums,
-                    artists = artists,
-                    genres = genres,
-                    coverFlowIndex = clampedCover
-                )
+            lastMediaSignature = signature
+
+            val prevSongs = _uiState.value.songs
+            val changed = !hasCompletedInitialScan || songs != prevSongs
+            val prevUris = prevSongs.mapTo(HashSet()) { it.contentUri }
+            val addedCount = songs.count { it.contentUri !in prevUris }
+            val wasInitial = !hasCompletedInitialScan
+            hasCompletedInitialScan = true
+
+            if (changed) {
+                val albums = MusicRepository.buildAlbums(songs)
+                val artists = MusicRepository.buildArtists(albums, songs)
+                val genres = MusicRepository.buildGenres(songs)
+                _uiState.update { state ->
+                    val clampedCover = state.coverFlowIndex.coerceIn(0, (albums.size - 1).coerceAtLeast(0))
+                    state.copy(
+                        isScanning = false,
+                        songs = songs,
+                        albums = albums,
+                        artists = artists,
+                        genres = genres,
+                        coverFlowIndex = clampedCover
+                    )
+                }
+                if (silent && !wasInitial && addedCount > 0) {
+                    showToast(if (addedCount == 1) "1 new song added" else "$addedCount new songs added")
+                }
+            } else if (!silent) {
+                _uiState.update { it.copy(isScanning = false) }
+            }
+
+            if (pendingRescan) {
+                val runSilent = pendingRescanSilent
+                pendingRescan = false
+                pendingRescanSilent = true
+                scanJob = null
+                scanLibrary(silent = runSilent)
             }
         }
     }
@@ -197,32 +321,40 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
         val state = _uiState.value
         if (state.isSleeping || !state.hasAudioPermission) return
 
-        feedback.wheelTick(state.settings.clickerMode, state.settings.hapticsEnabled)
+        feedback.wheelTick(
+            clickerMode = state.settings.clickerMode,
+            hapticsEnabled = state.settings.hapticsEnabled,
+            isPlaying = state.playback.isPlaying
+        )
 
         when (state.currentDestination) {
             is PodDestination.NowPlaying -> handleNowPlayingWheel(rawSteps)
             is PodDestination.CoverFlow -> handleCoverFlowWheel(rawSteps)
+            is PodDestination.Search -> handleSearchWheel(rawSteps)
             is PodDestination.About -> Unit
             is PodDestination.Settings -> moveMenuSelection(rawSteps, settingsRows(state.settings).size, null)
             else -> {
                 val items = buildMenuItems(state)
-                val initialList = if (isFastSpin && items.size >= 18) {
-                    when (state.currentDestination) {
-                        is PodDestination.Songs, is PodDestination.PlaylistSongs, is PodDestination.GenreSongs ->
-                            items.map { it.song?.sortInitial ?: it.title.firstOrNull()?.uppercaseChar() ?: '#' }
-                        is PodDestination.Artists -> items.map { it.title.firstOrNull()?.uppercaseChar() ?: '#' }
-                        is PodDestination.Albums, is PodDestination.ArtistAlbums -> items.map { it.title.firstOrNull()?.uppercaseChar() ?: '#' }
-                        else -> null
-                    }
-                } else null
-                moveMenuSelection(rawSteps, items.size, initialList)
+                val initials = alphabetInitialsFor(state.currentDestination, items)
+                if (initials != null && isFastSpin && items.size >= 8) {
+                    val current = state.currentEntry.selectedIndex.coerceIn(0, items.lastIndex)
+                    val direction = if (rawSteps > 0) 1 else -1
+                    val targetIdx = SearchEngine.findNextLetterIndex(initials, current, direction)
+                    jumpMenuToIndex(targetIdx, initials[targetIdx])
+                } else {
+                    moveMenuSelection(rawSteps, items.size, initials)
+                }
             }
         }
     }
 
     fun onWheelButtonTap(button: WheelButton) {
         val state = _uiState.value
-        feedback.buttonClick(state.settings.clickerMode, state.settings.hapticsEnabled)
+        feedback.buttonClick(
+            clickerMode = state.settings.clickerMode,
+            hapticsEnabled = state.settings.hapticsEnabled,
+            isPlaying = state.playback.isPlaying
+        )
 
         // Pressing any button wakes OLED standby screen
         if (state.isSleeping) {
@@ -240,8 +372,26 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
 
         when (button) {
             WheelButton.PLAY_PAUSE -> playerController.togglePlayPause()
-            WheelButton.NEXT -> playerController.skipNext()
-            WheelButton.PREV -> playerController.skipPreviousOrRestart()
+            WheelButton.NEXT -> {
+                if (state.currentDestination is PodDestination.Search &&
+                    state.settings.searchMode == SearchMode.CLASSIC &&
+                    state.searchFocus == SearchFocus.PICKER
+                ) {
+                    jumpToSearchResults()
+                } else {
+                    playerController.skipNext()
+                }
+            }
+            WheelButton.PREV -> {
+                if (state.currentDestination is PodDestination.Search &&
+                    state.settings.searchMode == SearchMode.CLASSIC &&
+                    state.searchFocus == SearchFocus.PICKER
+                ) {
+                    backspaceSearchQuery()
+                } else {
+                    playerController.skipPreviousOrRestart()
+                }
+            }
             WheelButton.MENU -> handleMenuTap()
             WheelButton.CENTER -> handleCenterTap()
         }
@@ -259,7 +409,12 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
                 navStack = listOf(PodNavEntry(PodDestination.Home, 0)),
                 navDirection = -1,
                 coverFlowFlippedAlbum = null,
-                fastScrollLetter = null
+                fastScrollLetter = null,
+                listLetterHint = null,
+                searchQuery = "",
+                searchFocus = SearchFocus.PICKER,
+                searchPickerIndex = 0,
+                searchResultIndex = 0
             )
         }
     }
@@ -267,9 +422,16 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
     fun onCenterHold() {
         val state = _uiState.value
         if (state.isSleeping || !state.hasAudioPermission) return
-        val targetSong: Song? = when (val dest = state.currentDestination) {
+        if (state.currentDestination is PodDestination.Search &&
+            state.settings.searchMode == SearchMode.CLASSIC &&
+            state.searchFocus == SearchFocus.PICKER
+        ) {
+            return
+        }
+        val targetSong: Song? = when (state.currentDestination) {
             is PodDestination.NowPlaying -> state.playback.currentSong
             is PodDestination.CoverFlow -> state.coverFlowFlippedAlbum?.songs?.getOrNull(state.coverFlowTrackIndex)
+            is PodDestination.Search -> searchResults(state).getOrNull(state.searchResultIndex)?.song
             else -> buildMenuItems(state).getOrNull(state.currentEntry.selectedIndex)?.song
         }
         if (targetSong != null) {
@@ -295,7 +457,15 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onSeekHoldStep(direction: Int) {
         val state = _uiState.value
-        if (state.isSleeping || state.playback.currentSong == null) return
+        if (state.isSleeping) return
+        if (state.currentDestination is PodDestination.Search &&
+            state.settings.searchMode == SearchMode.CLASSIC &&
+            state.searchFocus == SearchFocus.PICKER
+        ) {
+            if (direction < 0) backspaceSearchQuery()
+            return
+        }
+        if (state.playback.currentSong == null) return
         seekHoldCount++
         val magnitudeMs = when {
             seekHoldCount > 12 -> 10_000L
@@ -314,6 +484,13 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun handleMenuTap() {
         val state = _uiState.value
+        if (state.currentDestination is PodDestination.Search &&
+            state.settings.searchMode == SearchMode.CLASSIC &&
+            state.searchFocus == SearchFocus.RESULTS
+        ) {
+            _uiState.update { it.copy(searchFocus = SearchFocus.PICKER) }
+            return
+        }
         if (state.currentDestination is PodDestination.CoverFlow && state.coverFlowFlippedAlbum != null) {
             _uiState.update { it.copy(coverFlowFlippedAlbum = null, coverFlowTrackIndex = 0) }
             return
@@ -324,6 +501,7 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
                     navStack = it.navStack.dropLast(1),
                     navDirection = -1,
                     fastScrollLetter = null,
+                    listLetterHint = null,
                     showVolumeOverlay = false
                 )
             }
@@ -349,6 +527,7 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
+            is PodDestination.Search -> handleSearchCenterTap()
             is PodDestination.Settings -> activateSettingsRow(state.currentEntry.selectedIndex)
             is PodDestination.About -> handleMenuTap()
             else -> {
@@ -434,6 +613,44 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun alphabetInitialsFor(dest: PodDestination, items: List<MenuRowItem>): List<Char>? {
+        if (items.isEmpty()) return null
+        return when (dest) {
+            is PodDestination.Songs, is PodDestination.GenreSongs ->
+                items.map { it.song?.sortInitial ?: initialOf(it.title) }
+            is PodDestination.Artists, is PodDestination.Albums, is PodDestination.Genres ->
+                items.map { initialOf(it.title) }
+            else -> null
+        }
+    }
+
+    private fun initialOf(text: String): Char {
+        val ch = text.trim().firstOrNull()?.uppercaseChar() ?: '#'
+        return if (ch in 'A'..'Z') ch else '#'
+    }
+
+    private fun jumpMenuToIndex(targetIndex: Int, letter: Char) {
+        _uiState.update { state ->
+            val updatedTop = state.currentEntry.copy(selectedIndex = targetIndex)
+            state.copy(
+                navStack = state.navStack.dropLast(1) + updatedTop,
+                fastScrollLetter = letter,
+                listLetterHint = null
+            )
+        }
+        letterHintJob?.cancel()
+        flashFastScrollLetter(letter, durationMs = 850L)
+    }
+
+    private fun flashFastScrollLetter(letter: Char, durationMs: Long = 600L) {
+        fastScrollJob?.cancel()
+        _uiState.update { it.copy(fastScrollLetter = letter) }
+        fastScrollJob = viewModelScope.launch {
+            delay(durationMs)
+            _uiState.update { it.copy(fastScrollLetter = null) }
+        }
+    }
+
     private fun moveMenuSelection(steps: Int, count: Int, initials: List<Char>?) {
         if (count <= 0) return
         val current = _uiState.value.currentEntry.selectedIndex
@@ -444,15 +661,15 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
             val updatedTop = state.currentEntry.copy(selectedIndex = next)
             state.copy(
                 navStack = state.navStack.dropLast(1) + updatedTop,
-                fastScrollLetter = letter ?: state.fastScrollLetter
+                listLetterHint = letter
             )
         }
 
         if (letter != null) {
-            fastScrollJob?.cancel()
-            fastScrollJob = viewModelScope.launch {
-                delay(750L)
-                _uiState.update { it.copy(fastScrollLetter = null) }
+            letterHintJob?.cancel()
+            letterHintJob = viewModelScope.launch {
+                delay(900L)
+                _uiState.update { it.copy(listLetterHint = null) }
             }
         }
     }
@@ -470,6 +687,18 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
             MenuRowAction.OPEN_SONGS -> pushDestination(PodDestination.Songs)
             MenuRowAction.OPEN_GENRES -> pushDestination(PodDestination.Genres)
             MenuRowAction.OPEN_NOW_PLAYING -> pushDestination(PodDestination.NowPlaying)
+            MenuRowAction.OPEN_SEARCH -> {
+                _uiState.update {
+                    it.copy(
+                        searchQuery = "",
+                        searchFocus = SearchFocus.PICKER,
+                        searchPickerIndex = 0,
+                        searchResultIndex = 0,
+                        fastScrollLetter = null
+                    )
+                }
+                pushDestination(PodDestination.Search)
+            }
             MenuRowAction.OPEN_SETTINGS -> pushDestination(PodDestination.Settings)
             MenuRowAction.SHUFFLE_ALL -> {
                 val all = _uiState.value.songs
@@ -516,6 +745,7 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
         CLICKER,
         HAPTICS,
         WHEEL_SPEED,
+        SEARCH_MODE,
         EQ,
         SHUFFLE,
         REPEAT,
@@ -537,6 +767,17 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
             SettingsRowId.CLICKER -> updateSetting { it.copy(clickerMode = nextEnum(settings.clickerMode)) }
             SettingsRowId.HAPTICS -> updateSetting { it.copy(hapticsEnabled = !settings.hapticsEnabled) }
             SettingsRowId.WHEEL_SPEED -> updateSetting { it.copy(wheelSpeed = nextEnum(settings.wheelSpeed)) }
+            SettingsRowId.SEARCH_MODE -> {
+                val nextMode = nextEnum(settings.searchMode)
+                updateSetting { it.copy(searchMode = nextMode) }
+                _uiState.update {
+                    it.copy(
+                        searchFocus = SearchFocus.PICKER,
+                        searchResultIndex = 0
+                    )
+                }
+                showToast("Search: ${nextMode.label}")
+            }
             SettingsRowId.EQ -> {
                 val nextEq = nextEnum(settings.eqPreset)
                 updateSetting { it.copy(eqPreset = nextEq) }
@@ -739,7 +980,8 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
             state.copy(
                 navStack = state.navStack + PodNavEntry(destination, 0),
                 navDirection = 1,
-                fastScrollLetter = null
+                fastScrollLetter = null,
+                listLetterHint = null
             )
         }
     }
@@ -771,6 +1013,7 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
                     add(MenuRowItem("Now Playing", previewKey = "nowplaying", previewArtUri = state.playback.currentSong.albumArtUri, action = MenuRowAction.OPEN_NOW_PLAYING))
                 }
                 add(MenuRowItem("Shuffle Songs", showChevron = false, previewKey = "shuffle", action = MenuRowAction.SHUFFLE_ALL))
+                add(MenuRowItem("Search", subtitle = state.settings.searchMode.label, previewKey = "search", action = MenuRowAction.OPEN_SEARCH))
                 add(MenuRowItem("Settings", previewKey = "settings", action = MenuRowAction.OPEN_SETTINGS))
             }
 
@@ -781,7 +1024,8 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
                 MenuRowItem("Albums", subtitle = "${state.albums.size} albums", previewKey = "m_al", action = MenuRowAction.OPEN_ALBUMS),
                 MenuRowItem("Songs", subtitle = "${state.songs.size} songs", previewKey = "m_so", action = MenuRowAction.OPEN_SONGS),
                 MenuRowItem("Genres", subtitle = "${state.genres.size} genres", previewKey = "m_ge", action = MenuRowAction.OPEN_GENRES),
-                MenuRowItem("Shuffle Songs", showChevron = false, previewKey = "m_sh", action = MenuRowAction.SHUFFLE_ALL)
+                MenuRowItem("Shuffle Songs", showChevron = false, previewKey = "m_sh", action = MenuRowAction.SHUFFLE_ALL),
+                MenuRowItem("Search", subtitle = state.settings.searchMode.label, previewKey = "m_sr", action = MenuRowAction.OPEN_SEARCH)
             )
 
             is PodDestination.Playlists -> listOf(
@@ -888,6 +1132,7 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
             MenuRowItem("Clicker", trailingValue = s.clickerMode.label, showChevron = false, action = MenuRowAction.OPEN_SETTINGS),
             MenuRowItem("Haptics", trailingValue = if (s.hapticsEnabled) "On" else "Off", showChevron = false, action = MenuRowAction.OPEN_SETTINGS),
             MenuRowItem("Wheel Speed", trailingValue = s.wheelSpeed.label, showChevron = false, action = MenuRowAction.OPEN_SETTINGS),
+            MenuRowItem("Search", trailingValue = s.searchMode.label, showChevron = false, action = MenuRowAction.OPEN_SETTINGS),
             MenuRowItem("EQ", trailingValue = eqLabel, showChevron = false, action = MenuRowAction.OPEN_SETTINGS),
             MenuRowItem("Shuffle", trailingValue = if (s.shuffleEnabled) "Songs" else "Off", showChevron = false, action = MenuRowAction.OPEN_SETTINGS),
             MenuRowItem("Repeat", trailingValue = s.repeatMode.label, showChevron = false, action = MenuRowAction.OPEN_SETTINGS),
@@ -911,14 +1156,129 @@ class PodViewModel(application: Application) : AndroidViewModel(application) {
         song = song
     )
 
+    fun onSearchQueryChanged(newQuery: String) {
+        _uiState.update {
+            it.copy(
+                searchQuery = newQuery.take(SearchEngine.MAX_QUERY_LENGTH),
+                searchResultIndex = 0
+            )
+        }
+    }
+
+    fun onSearchClear() {
+        _uiState.update { it.copy(searchQuery = "", searchResultIndex = 0) }
+    }
+
+    fun onSearchResultClick(item: SearchResultItem) {
+        val state = _uiState.value
+        feedback.buttonClick(state.settings.clickerMode, state.settings.hapticsEnabled)
+        val results = searchResults(state)
+        val clickedIdx = results.indexOfFirst { it.key == item.key }.coerceAtLeast(0)
+        _uiState.update { it.copy(searchResultIndex = clickedIdx) }
+        activateSearchResult(item, results)
+    }
+
+    private fun searchResults(state: PodUiState): List<SearchResultItem> =
+        SearchEngine.search(
+            query = state.searchQuery,
+            artists = state.artists,
+            albums = state.albums,
+            songs = state.songs
+        )
+
+    private fun handleSearchWheel(steps: Int) {
+        val state = _uiState.value
+        if (state.settings.searchMode == SearchMode.CLASSIC && state.searchFocus == SearchFocus.PICKER) {
+            val delta = steps.coerceIn(-3, 3)
+            val nextIdx = SearchEngine.wrapPickerIndex(state.searchPickerIndex, delta)
+            val nextKey = SearchEngine.CLASSIC_PICKER_KEYS[nextIdx]
+            _uiState.update { it.copy(searchPickerIndex = nextIdx) }
+            flashFastScrollLetter(nextKey.first(), durationMs = 550L)
+        } else {
+            val results = searchResults(state)
+            if (results.isEmpty()) return
+            val nextIdx = (state.searchResultIndex + steps).coerceIn(0, results.lastIndex)
+            _uiState.update { it.copy(searchResultIndex = nextIdx) }
+        }
+    }
+
+    private fun handleSearchCenterTap() {
+        val state = _uiState.value
+        if (state.settings.searchMode == SearchMode.CLASSIC && state.searchFocus == SearchFocus.PICKER) {
+            val key = SearchEngine.CLASSIC_PICKER_KEYS.getOrNull(state.searchPickerIndex) ?: return
+            val updatedQuery = SearchEngine.applyClassicKey(state.searchQuery, key)
+            _uiState.update {
+                it.copy(
+                    searchQuery = updatedQuery,
+                    searchResultIndex = 0,
+                    fastScrollLetter = null
+                )
+            }
+        } else {
+            val results = searchResults(state)
+            val item = results.getOrNull(state.searchResultIndex) ?: return
+            activateSearchResult(item, results)
+        }
+    }
+
+    private fun jumpToSearchResults() {
+        val state = _uiState.value
+        val results = searchResults(state)
+        if (results.isNotEmpty()) {
+            _uiState.update {
+                it.copy(
+                    searchFocus = SearchFocus.RESULTS,
+                    searchResultIndex = 0,
+                    fastScrollLetter = null
+                )
+            }
+        } else {
+            showToast(if (state.searchQuery.isBlank()) "Press ● to Enter a Letter" else "No Matches")
+        }
+    }
+
+    private fun backspaceSearchQuery() {
+        _uiState.update { state ->
+            if (state.searchQuery.isEmpty()) state
+            else state.copy(
+                searchQuery = state.searchQuery.dropLast(1),
+                searchResultIndex = 0,
+                fastScrollLetter = null
+            )
+        }
+    }
+
+    private fun activateSearchResult(item: SearchResultItem, allResults: List<SearchResultItem>) {
+        when (item.type) {
+            SearchResultType.ARTIST -> item.artist?.let { pushDestination(PodDestination.ArtistAlbums(it.name)) }
+            SearchResultType.ALBUM -> item.album?.let { pushDestination(PodDestination.AlbumSongs(it.key, it.name)) }
+            SearchResultType.SONG -> {
+                val songList = allResults.mapNotNull { it.song }
+                val idx = songList.indexOfFirst { it.contentUri == item.song?.contentUri }.coerceAtLeast(0)
+                if (songList.isNotEmpty()) {
+                    startPlayback(songList, idx)
+                    pushDestination(PodDestination.NowPlaying)
+                }
+            }
+        }
+    }
+
     private inline fun <reified T : Enum<T>> nextEnum(current: T): T {
         val values = enumValues<T>()
         return values[(current.ordinal + 1) % values.size]
     }
 
     override fun onCleared() {
+        unregisterMediaObserver()
+        stopForegroundLibraryPoll()
+        observerDebounceJob?.cancel()
         feedback.release()
         playerController.release()
         super.onCleared()
+    }
+
+    private companion object {
+        const val MEDIA_OBSERVER_DEBOUNCE_MS = 1_200L
+        const val AUTO_POLL_INTERVAL_MS = 5_000L
     }
 }

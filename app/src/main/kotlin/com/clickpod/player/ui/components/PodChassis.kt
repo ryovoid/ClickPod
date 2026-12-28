@@ -13,11 +13,13 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -34,6 +36,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -51,9 +54,13 @@ fun PodChassis(
     backlightDimAlpha: Float,
     screenContent: @Composable () -> Unit,
     wheelContent: @Composable () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    expandScreenForIme: Boolean = false
 ) {
     val palette = LocalClickPodPalette.current
+    val density = LocalDensity.current
+    val imeBottomDp = with(density) { WindowInsets.ime.getBottom(this).toDp() }
+    val isImeVisible = imeBottomDp > 0.dp
 
     Box(
         modifier = modifier
@@ -72,9 +79,33 @@ fun PodChassis(
         contentAlignment = Alignment.Center
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val isLandscapeOrWide = maxWidth > maxHeight * 1.12f
+            // Keep orientation choice stable while the soft keyboard shrinks maxHeight in portrait
+            val effectiveHeight = maxHeight + imeBottomDp
+            val isLandscapeOrWide = maxWidth > effectiveHeight * 1.12f
 
-            if (isLandscapeOrWide) {
+            if (expandScreenForIme && isImeVisible) {
+                // Give Normal Search full LCD room directly above the open soft keyboard
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = if (isLandscapeOrWide) maxWidth else 460.dp)
+                        .fillMaxSize()
+                        .align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    TopHardwareEdge(
+                        isHoldLocked = isHoldLocked,
+                        onToggleHold = onToggleHold
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    LcdFrame(
+                        backlightDimAlpha = backlightDimAlpha,
+                        content = screenContent,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                    )
+                }
+            } else if (isLandscapeOrWide) {
                 // Wide / Foldable / Landscape adaptive layout: LCD left, Click Wheel right
                 Column(modifier = Modifier.fillMaxSize()) {
                     TopHardwareEdge(

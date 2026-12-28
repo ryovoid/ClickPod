@@ -46,16 +46,60 @@ class MusicRepository(private val context: Context) {
         result.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title })
     }
 
+    /** Lightweight integer-only MediaStore change signature for zero-jank auto-detection. */
+    data class MediaStoreSignature(
+        val count: Int,
+        val maxId: Long,
+        val maxDateAddedSec: Long,
+        val maxDateModifiedSec: Long,
+        val idChecksum: Long
+    )
+
+    suspend fun computeMediaStoreSignature(): MediaStoreSignature = withContext(Dispatchers.IO) {
+        val collection = audioCollectionUri()
+        val projection = arrayOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.DATE_ADDED,
+            MediaStore.Audio.Media.DATE_MODIFIED
+        )
+        var count = 0
+        var maxId = 0L
+        var maxAdded = 0L
+        var maxModified = 0L
+        var checksum = 0L
+
+        runCatching {
+            context.contentResolver.query(collection, projection, null, null, null)?.use { cursor ->
+                val idCol = cursor.getColumnIndex(MediaStore.Audio.Media._ID)
+                val addedCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_ADDED)
+                val modCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_MODIFIED)
+                while (cursor.moveToNext()) {
+                    count++
+                    val id = if (idCol >= 0) cursor.getLong(idCol) else 0L
+                    val added = if (addedCol >= 0) cursor.getLong(addedCol) else 0L
+                    val mod = if (modCol >= 0) cursor.getLong(modCol) else 0L
+                    if (id > maxId) maxId = id
+                    if (added > maxAdded) maxAdded = added
+                    if (mod > maxModified) maxModified = mod
+                    checksum = checksum xor (id * 31L + mod)
+                }
+            }
+        }
+        MediaStoreSignature(
+            count = count,
+            maxId = maxId,
+            maxDateAddedSec = maxAdded,
+            maxDateModifiedSec = maxModified,
+            idChecksum = checksum
+        )
+    }
+
     private fun queryMediaStore(
         seenUris: MutableSet<String>,
         metaMap: Map<String, UserSongMeta>,
         includeRecordings: Boolean
     ): List<Song> {
-        val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
-        } else {
-            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-        }
+        val collection = audioCollectionUri()
 
         val projection = buildList {
             add(MediaStore.Audio.Media._ID)
@@ -347,6 +391,12 @@ class MusicRepository(private val context: Context) {
     }
 
     companion object {
+        fun audioCollectionUri(): Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        } else {
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        }
+
         fun buildAlbums(songs: List<Song>): List<AlbumGroup> {
             return songs
                 .groupBy { "${it.album.lowercase()}||${it.artist.lowercase()}" }

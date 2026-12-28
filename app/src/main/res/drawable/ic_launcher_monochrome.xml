@@ -1,0 +1,32 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer Click Wheel ring with punched inner gap and crisp iPod control cutouts -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="
+            M54,25 A29,29 0 1,0 54,83 A29,29 0 1,0 54,25 Z
+            M54,40.5 A13.5,13.5 0 1,0 54,67.5 A13.5,13.5 0 1,0 54,40.5 Z
+            M49.5,30.2 L58.5,30.2 L58.5,31.1 L49.5,31.1 Z
+            M49.5,32.05 L58.5,32.05 L58.5,32.95 L49.5,32.95 Z
+            M49.5,33.9 L58.5,33.9 L58.5,34.8 L49.5,34.8 Z
+            M29.0,51.8 L29.9,51.8 L29.9,56.2 L29.0,56.2 Z
+            M33.0,51.8 L33.0,56.2 L29.9,54.0 Z
+            M36.1,51.8 L36.1,56.2 L33.0,54.0 Z
+            M71.9,51.8 L71.9,56.2 L75.0,54.0 Z
+            M75.0,51.8 L75.0,56.2 L78.1,54.0 Z
+            M78.1,51.8 L79.0,51.8 L79.0,56.2 L78.1,56.2 Z
+            M50.2,73.3 L50.2,77.7 L54.0,75.5 Z
+            M54.8,73.3 L55.9,73.3 L55.9,77.7 L54.8,77.7 Z
+            M56.7,73.3 L57.8,73.3 L57.8,77.7 L56.7,77.7 Z" />
+    <!-- Center button with punched play triangle -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="
+            M54,43.5 A10.5,10.5 0 1,0 54,64.5 A10.5,10.5 0 1,0 54,43.5 Z
+            M50.5,48.5 L50.5,59.5 L59.5,54.0 Z" />
+</vector>

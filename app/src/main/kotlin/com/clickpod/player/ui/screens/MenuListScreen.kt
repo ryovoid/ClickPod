@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.ViewCarousel
@@ -55,6 +56,8 @@ import com.clickpod.player.model.MenuRowItem
 import com.clickpod.player.model.PlaybackUiState
 import com.clickpod.player.model.PodLayoutMode
 import com.clickpod.player.ui.components.AlbumArtwork
+import com.clickpod.player.ui.components.ArtworkSlideshowPane
+import com.clickpod.player.ui.components.SongDeckSlideshowPane
 import com.clickpod.player.ui.theme.LocalClickPodPalette
 
 /**
@@ -73,6 +76,8 @@ fun MenuListScreen(
     playback: PlaybackUiState,
     previewFallbackArtUris: List<String>,
     emptyMessage: String = "No Items",
+    listLetterHint: Char? = null,
+    useSongDeckSlideshow: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalClickPodPalette.current
@@ -163,11 +168,33 @@ fun MenuListScreen(
                         selectedItem = items[safeSelected],
                         playback = playback,
                         fallbackArtUris = previewFallbackArtUris,
+                        deckSongs = if (useSongDeckSlideshow) items.mapNotNull { it.song } else emptyList(),
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
                     )
                 }
+            }
+        }
+
+        // Compact top-right corner letter pill while browsing alphabetical lists
+        if (fastScrollLetter == null && listLetterHint != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 6.dp, end = 8.dp)
+                    .size(26.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(palette.badgeBg.copy(alpha = 0.88f))
+                    .border(0.75.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(6.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = listLetterHint.toString(),
+                    color = palette.badgeText,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
 
@@ -276,99 +303,160 @@ private fun SplitPreviewPane(
     selectedItem: MenuRowItem,
     playback: PlaybackUiState,
     fallbackArtUris: List<String>,
+    deckSongs: List<com.clickpod.player.model.Song> = emptyList(),
     modifier: Modifier = Modifier
 ) {
     val palette = LocalClickPodPalette.current
+    if (deckSongs.isNotEmpty()) {
+        SongDeckSlideshowPane(
+            songs = deckSongs,
+            activeSong = selectedItem.song,
+            modifier = modifier
+        )
+        return
+    }
+    val slideshowUris = when (selectedItem.action) {
+        MenuRowAction.OPEN_MUSIC,
+        MenuRowAction.OPEN_COVER_FLOW,
+        MenuRowAction.OPEN_ARTISTS,
+        MenuRowAction.OPEN_ALBUMS,
+        MenuRowAction.OPEN_SONGS -> fallbackArtUris
+        MenuRowAction.OPEN_ALBUM,
+        MenuRowAction.OPEN_ARTIST -> listOfNotNull(selectedItem.previewArtUri)
+        else -> emptyList()
+    }
+    val useFullBleedSlideshow = slideshowUris.isNotEmpty()
+    val transitionKey = if (
+        selectedItem.action == MenuRowAction.OPEN_MUSIC ||
+        selectedItem.action == MenuRowAction.OPEN_COVER_FLOW ||
+        selectedItem.action == MenuRowAction.OPEN_ARTISTS ||
+        selectedItem.action == MenuRowAction.OPEN_ALBUMS ||
+        selectedItem.action == MenuRowAction.OPEN_SONGS
+    ) {
+        "library_slideshow"
+    } else {
+        selectedItem.previewKey
+    }
+
     Box(
         modifier = modifier
             .background(palette.previewSurface)
-            .padding(12.dp),
+            .then(if (useFullBleedSlideshow) Modifier else Modifier.padding(12.dp)),
         contentAlignment = Alignment.Center
     ) {
         AnimatedContent(
-            targetState = selectedItem.previewKey,
+            targetState = transitionKey,
             transitionSpec = { fadeIn() togetherWith fadeOut() },
             label = "splitPreview"
-        ) { _ ->
-            val previewArt = selectedItem.previewArtUri
-                ?: playback.currentSong?.albumArtUri
-                ?: fallbackArtUris.firstOrNull()
+        ) { targetKey ->
+            if (targetKey == "library_slideshow" && fallbackArtUris.isNotEmpty()) {
+                ArtworkSlideshowPane(
+                    artUris = fallbackArtUris,
+                    modifier = Modifier.fillMaxSize(),
+                    emptyContent = {
+                        IconPreviewCard(Icons.Filled.MusicNote, selectedItem.subtitle ?: "ClickPod")
+                    }
+                )
+            } else if (
+                (selectedItem.action == MenuRowAction.OPEN_ALBUM ||
+                    selectedItem.action == MenuRowAction.OPEN_ARTIST) &&
+                !selectedItem.previewArtUri.isNullOrBlank()
+            ) {
+                ArtworkSlideshowPane(
+                    artUris = listOf(selectedItem.previewArtUri),
+                    modifier = Modifier.fillMaxSize(),
+                    emptyContent = {
+                        IconPreviewCard(
+                            if (selectedItem.action == MenuRowAction.OPEN_ARTIST) Icons.Filled.Person else Icons.Filled.Album,
+                            selectedItem.subtitle ?: selectedItem.title
+                        )
+                    }
+                )
+            } else {
+                val previewArt = selectedItem.previewArtUri
+                    ?: playback.currentSong?.albumArtUri
+                    ?: fallbackArtUris.firstOrNull()
 
-            when (selectedItem.action) {
-                MenuRowAction.OPEN_NOW_PLAYING -> {
-                    val song = playback.currentSong
-                    if (song != null) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
+                when (selectedItem.action) {
+                    MenuRowAction.OPEN_NOW_PLAYING -> {
+                        val song = playback.currentSong
+                        if (song != null) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                AlbumArtwork(
+                                    artUri = song.albumArtUri,
+                                    contentDescription = song.album,
+                                    showReflection = true,
+                                    reflectionHeight = 16.dp,
+                                    modifier = Modifier.size(92.dp)
+                                )
+                                Text(
+                                    text = song.title,
+                                    color = palette.primaryText,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
+                                )
+                                Text(
+                                    text = "${song.artist} · ${song.formatLabel}",
+                                    color = palette.secondaryText,
+                                    fontSize = 9.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        } else {
+                            IconPreviewCard(Icons.Filled.MusicNote, "Nothing Playing")
+                        }
+                    }
+
+                    MenuRowAction.OPEN_SETTINGS -> IconPreviewCard(Icons.Filled.Settings, "Dark Charcoal\nAudio & Wheel")
+                    MenuRowAction.OPEN_SEARCH -> IconPreviewCard(
+                        Icons.Filled.Search,
+                        selectedItem.subtitle?.let { "Search Library\n$it" } ?: "Search Library"
+                    )
+                    MenuRowAction.SHUFFLE_ALL -> IconPreviewCard(Icons.Filled.Shuffle, "Shuffle All Songs")
+                    MenuRowAction.OPEN_COVER_FLOW -> ArtworkShowcase(previewArt, Icons.Filled.ViewCarousel, "Cover Flow")
+                    MenuRowAction.OPEN_PLAYLISTS -> IconPreviewCard(Icons.AutoMirrored.Filled.QueueMusic, "Smart & On-The-Go")
+                    MenuRowAction.OPEN_GENRES -> IconPreviewCard(Icons.Filled.LibraryMusic, "Browse Genres")
+                    MenuRowAction.OPEN_ARTISTS, MenuRowAction.OPEN_ARTIST ->
+                        ArtworkShowcase(previewArt, Icons.Filled.Person, selectedItem.subtitle ?: selectedItem.title)
+                    MenuRowAction.OPEN_ALBUMS, MenuRowAction.OPEN_ALBUM ->
+                        ArtworkShowcase(previewArt, Icons.Filled.Album, selectedItem.subtitle ?: selectedItem.title)
+                    MenuRowAction.PLAY_SONG -> {
+                        val song = selectedItem.song
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             AlbumArtwork(
-                                artUri = song.albumArtUri,
-                                contentDescription = song.album,
+                                artUri = song?.albumArtUri,
+                                contentDescription = song?.album.orEmpty(),
                                 showReflection = true,
                                 reflectionHeight = 16.dp,
-                                modifier = Modifier.size(92.dp)
+                                modifier = Modifier.size(96.dp)
                             )
-                            Text(
-                                text = song.title,
-                                color = palette.primaryText,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                textAlign = TextAlign.Center
-                            )
-                            Text(
-                                text = "${song.artist} · ${song.formatLabel}",
-                                color = palette.secondaryText,
-                                fontSize = 9.5.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    } else {
-                        IconPreviewCard(Icons.Filled.MusicNote, "Nothing Playing")
-                    }
-                }
-
-                MenuRowAction.OPEN_SETTINGS -> IconPreviewCard(Icons.Filled.Settings, "Dark Charcoal\nAudio & Wheel")
-                MenuRowAction.SHUFFLE_ALL -> IconPreviewCard(Icons.Filled.Shuffle, "Shuffle All Songs")
-                MenuRowAction.OPEN_COVER_FLOW -> ArtworkShowcase(previewArt, Icons.Filled.ViewCarousel, "Cover Flow")
-                MenuRowAction.OPEN_PLAYLISTS -> IconPreviewCard(Icons.AutoMirrored.Filled.QueueMusic, "Smart & On-The-Go")
-                MenuRowAction.OPEN_GENRES -> IconPreviewCard(Icons.Filled.LibraryMusic, "Browse Genres")
-                MenuRowAction.OPEN_ARTISTS, MenuRowAction.OPEN_ARTIST ->
-                    ArtworkShowcase(previewArt, Icons.Filled.Person, selectedItem.subtitle ?: selectedItem.title)
-                MenuRowAction.OPEN_ALBUMS, MenuRowAction.OPEN_ALBUM ->
-                    ArtworkShowcase(previewArt, Icons.Filled.Album, selectedItem.subtitle ?: selectedItem.title)
-                MenuRowAction.PLAY_SONG -> {
-                    val song = selectedItem.song
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        AlbumArtwork(
-                            artUri = song?.albumArtUri,
-                            contentDescription = song?.album.orEmpty(),
-                            showReflection = true,
-                            reflectionHeight = 16.dp,
-                            modifier = Modifier.size(96.dp)
-                        )
-                        if (song != null) {
-                            Text(
-                                text = song.artist,
-                                color = palette.primaryText,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "${song.formatLabel} · ${AudioFormatHelper.formatDuration(song.durationMs)}",
-                                color = palette.secondaryText,
-                                fontSize = 9.5.sp,
-                                maxLines = 1
-                            )
+                            if (song != null) {
+                                Text(
+                                    text = song.artist,
+                                    color = palette.primaryText,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${song.formatLabel} · ${AudioFormatHelper.formatDuration(song.durationMs)}",
+                                    color = palette.secondaryText,
+                                    fontSize = 9.5.sp,
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
+                    else -> ArtworkShowcase(previewArt, Icons.Filled.MusicNote, selectedItem.subtitle ?: "ClickPod")
                 }
-                else -> ArtworkShowcase(previewArt, Icons.Filled.MusicNote, selectedItem.subtitle ?: "ClickPod")
             }
         }
     }

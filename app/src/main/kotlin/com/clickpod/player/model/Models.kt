@@ -97,6 +97,17 @@ enum class WheelSpeed(val label: String, val degreesPerTick: Float) {
 }
 
 @Serializable
+enum class SearchMode(val label: String) {
+    CLASSIC("Classic Wheel"),
+    NORMAL("Normal")
+}
+
+enum class SearchFocus {
+    PICKER,
+    RESULTS
+}
+
+@Serializable
 enum class ClickerMode(val label: String) {
     SPEAKER("Speaker"),
     OFF("Off")
@@ -148,6 +159,7 @@ data class PodSettings(
     val clickerMode: ClickerMode = ClickerMode.SPEAKER,
     val hapticsEnabled: Boolean = true,
     val wheelSpeed: WheelSpeed = WheelSpeed.NORMAL,
+    val searchMode: SearchMode = SearchMode.CLASSIC,
     val eqPreset: PodEqPreset = PodEqPreset.OFF,
     val shuffleEnabled: Boolean = false,
     val repeatMode: PodRepeatMode = PodRepeatMode.OFF,
@@ -197,6 +209,7 @@ enum class MenuRowAction {
     OPEN_SONGS,
     OPEN_GENRES,
     OPEN_NOW_PLAYING,
+    OPEN_SEARCH,
     SHUFFLE_ALL,
     OPEN_SETTINGS,
     OPEN_ON_THE_GO,
@@ -274,6 +287,10 @@ sealed interface PodDestination {
         override val title = "Cover Flow"
     }
 
+    data object Search : PodDestination {
+        override val title = "Search"
+    }
+
     data object NowPlaying : PodDestination {
         override val title = "Now Playing"
     }
@@ -326,7 +343,12 @@ data class PodUiState(
     val coverFlowIndex: Int = 0,
     val coverFlowFlippedAlbum: AlbumGroup? = null,
     val coverFlowTrackIndex: Int = 0,
+    val searchQuery: String = "",
+    val searchFocus: SearchFocus = SearchFocus.PICKER,
+    val searchPickerIndex: Int = 0,
+    val searchResultIndex: Int = 0,
     val fastScrollLetter: Char? = null,
+    val listLetterHint: Char? = null,
     val isHoldLocked: Boolean = false,
     val holdPulseToken: Int = 0,
     val isSleeping: Boolean = false,

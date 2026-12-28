@@ -231,9 +231,9 @@ fun ClickWheel(
                                     if (isRotating) {
                                         pointer.consume()
                                         val angularSpeedDegPerSec = abs(delta) / dtSec
-                                        val isFast = angularSpeedDegPerSec > 230f
+                                        val isFast = angularSpeedDegPerSec > 175f
                                         fastStreak = if (isFast) (fastStreak + 1).coerceAtMost(20) else (fastStreak - 1).coerceAtLeast(0)
-                                        val fastMode = fastStreak >= 4
+                                        val fastMode = fastStreak >= 2
 
                                         tickAccumulator += delta
                                         val threshold = currentDegreesPerTick.coerceAtLeast(6f)

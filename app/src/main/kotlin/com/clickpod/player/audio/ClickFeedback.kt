@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.SoundPool
 import android.os.Build
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -27,6 +28,7 @@ class ClickFeedback(context: Context) {
     private var buttonSoundId: Int = 0
     private var tickLoaded = false
     private var buttonLoaded = false
+    private var lastTickSoundAtMs = 0L
 
     private val vibrator: Vibrator? = runCatching {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -58,19 +60,26 @@ class ClickFeedback(context: Context) {
                 }
             }
 
+            // Remove legacy louder tick cache if present so upgrades pick up the softer click
+            File(appContext.cacheDir, "pod_tick.wav").delete()
+
             val tickFile = ensureClickWav(
-                name = "pod_tick.wav",
-                freqHz = 2850.0,
-                durationMs = 5,
-                decayRate = 950.0,
-                amplitude = 0.55
+                name = "pod_tick_v2.wav",
+                freqHz = 2100.0,
+                durationMs = 4,
+                decayRate = 1350.0,
+                amplitude = 0.38,
+                harmonicRatio = 1.45,
+                harmonicMix = 0.14
             )
             val buttonFile = ensureClickWav(
                 name = "pod_press.wav",
                 freqHz = 1850.0,
                 durationMs = 9,
                 decayRate = 580.0,
-                amplitude = 0.72
+                amplitude = 0.72,
+                harmonicRatio = 1.9,
+                harmonicMix = 0.28
             )
 
             tickSoundId = pool.load(tickFile.absolutePath, 1)
@@ -79,18 +88,32 @@ class ClickFeedback(context: Context) {
         }
     }
 
-    fun wheelTick(clickerMode: ClickerMode, hapticsEnabled: Boolean) {
+    fun wheelTick(
+        clickerMode: ClickerMode,
+        hapticsEnabled: Boolean,
+        isPlaying: Boolean = false
+    ) {
         if (clickerMode == ClickerMode.SPEAKER && tickLoaded) {
-            soundPool?.play(tickSoundId, 0.35f, 0.35f, 1, 0, 1.0f)
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastTickSoundAtMs >= MIN_TICK_SOUND_INTERVAL_MS) {
+                lastTickSoundAtMs = now
+                val volume = if (isPlaying) WHEEL_TICK_VOL_PLAYING else WHEEL_TICK_VOL_IDLE
+                soundPool?.play(tickSoundId, volume, volume, 1, 0, 1.0f)
+            }
         }
         if (hapticsEnabled) {
             vibrateTick(isStrong = false)
         }
     }
 
-    fun buttonClick(clickerMode: ClickerMode, hapticsEnabled: Boolean) {
+    fun buttonClick(
+        clickerMode: ClickerMode,
+        hapticsEnabled: Boolean,
+        isPlaying: Boolean = false
+    ) {
         if (clickerMode == ClickerMode.SPEAKER && buttonLoaded) {
-            soundPool?.play(buttonSoundId, 0.42f, 0.42f, 1, 0, 1.0f)
+            val volume = if (isPlaying) BUTTON_VOL_PLAYING else BUTTON_VOL_IDLE
+            soundPool?.play(buttonSoundId, volume, volume, 1, 0, 1.0f)
         }
         if (hapticsEnabled) {
             vibrateTick(isStrong = true)
@@ -131,7 +154,9 @@ class ClickFeedback(context: Context) {
         freqHz: Double,
         durationMs: Int,
         decayRate: Double,
-        amplitude: Double
+        amplitude: Double,
+        harmonicRatio: Double,
+        harmonicMix: Double
     ): File {
         val file = File(appContext.cacheDir, name)
         if (file.exists() && file.length() > 44L) return file
@@ -140,12 +165,14 @@ class ClickFeedback(context: Context) {
         val numSamples = (sampleRate * durationMs) / 1000
         val dataSize = numSamples * 2
         val pcm = ByteArray(dataSize)
+        val fundamentalMix = 1.0 - harmonicMix
 
         for (i in 0 until numSamples) {
             val t = i.toDouble() / sampleRate
-            // Crisp transient burst + slight second harmonic simulates physical piezo dome click
+            // Crisp transient burst + subtle harmonic simulates physical piezo dome click
             val envelope = exp(-decayRate * t)
-            val wave = (sin(2.0 * PI * freqHz * t) * 0.72 + sin(2.0 * PI * freqHz * 1.9 * t) * 0.28)
+            val wave = (sin(2.0 * PI * freqHz * t) * fundamentalMix +
+                sin(2.0 * PI * freqHz * harmonicRatio * t) * harmonicMix)
             val sample = (wave * envelope * amplitude * Short.MAX_VALUE)
                 .toInt()
                 .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
@@ -203,5 +230,13 @@ class ClickFeedback(context: Context) {
         soundPool = null
         tickLoaded = false
         buttonLoaded = false
+    }
+
+    private companion object {
+        const val MIN_TICK_SOUND_INTERVAL_MS = 32L
+        const val WHEEL_TICK_VOL_IDLE = 0.16f
+        const val WHEEL_TICK_VOL_PLAYING = 0.07f
+        const val BUTTON_VOL_IDLE = 0.24f
+        const val BUTTON_VOL_PLAYING = 0.12f
     }
 }

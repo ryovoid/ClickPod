@@ -2,8 +2,12 @@ package com.clickpod.player
 
 import com.clickpod.player.audio.FlacHeaderHelper
 import com.clickpod.player.data.LyricsParser
+import com.clickpod.player.data.MusicRepository
 import com.clickpod.player.data.RecordingFilter
+import com.clickpod.player.data.SearchEngine
+import com.clickpod.player.data.SearchResultType
 import com.clickpod.player.model.AudioFormatHelper
+import com.clickpod.player.model.Song
 import com.clickpod.player.model.WheelButton
 import com.clickpod.player.ui.components.WheelMath
 import org.junit.Assert.assertEquals
@@ -138,4 +142,109 @@ class ClickPodUnitTests {
         val estimated = FlacHeaderHelper.estimateTotalSamplesFromTail(info, tail)
         assertEquals(413_696L, estimated)
     }
+
+    @Test
+    fun searchEngine_classicPicker_containsOnlyAlphanumericAndWraps() {
+        val keys = SearchEngine.CLASSIC_PICKER_KEYS
+        assertEquals(36, keys.size)
+        assertEquals("A", keys.first())
+        assertEquals("9", keys.last())
+        assertTrue(keys.all { it.length == 1 && (it[0] in 'A'..'Z' || it[0] in '0'..'9') })
+
+        val lastIdx = keys.lastIndex
+        assertEquals(0, SearchEngine.wrapPickerIndex(0, 0))
+        assertEquals(lastIdx, SearchEngine.wrapPickerIndex(0, -1))
+        assertEquals(0, SearchEngine.wrapPickerIndex(lastIdx, 1))
+
+        var query = ""
+        query = SearchEngine.applyClassicKey(query, "D")
+        query = SearchEngine.applyClassicKey(query, "A")
+        query = SearchEngine.applyClassicKey(query, "F")
+        query = SearchEngine.applyClassicKey(query, "5")
+        assertEquals("DAF5", query)
+        assertEquals(SearchEngine.MAX_QUERY_LENGTH, SearchEngine.applyClassicKey("A".repeat(SearchEngine.MAX_QUERY_LENGTH), "B").length)
+    }
+
+    @Test
+    fun searchEngine_ranksAndGroupsArtistsAlbumsSongs() {
+        val songs = listOf(
+            sampleSong(1, "Midnight City", "M83", "Hurry Up"),
+            sampleSong(2, "The Midnight Echo", "Aurora", "Night Tales"),
+            sampleSong(3, "Starlight", "Muse", "Black Holes"),
+            sampleSong(4, "Supermassive Black Hole", "Muse", "Black Holes"),
+            sampleSong(5, "In the Middle of Nowhere", "Echoes", "Midnight Run")
+        )
+        val albums = MusicRepository.buildAlbums(songs)
+        val artists = MusicRepository.buildArtists(albums, songs)
+
+        assertTrue(SearchEngine.search("   ", artists, albums, songs).isEmpty())
+
+        val midnight = SearchEngine.search("midnight", artists, albums, songs)
+        assertEquals(SearchResultType.ALBUM, midnight.first().type)
+        assertEquals("Midnight Run", midnight.first().title)
+        val midnightSongs = midnight.filter { it.type == SearchResultType.SONG }.map { it.title }
+        assertEquals(listOf("Midnight City", "The Midnight Echo", "In the Middle of Nowhere"), midnightSongs)
+
+        val multiToken = SearchEngine.search("muse star", artists, albums, songs)
+        assertEquals(1, multiToken.size)
+        assertEquals("Starlight", multiToken.first().title)
+        assertEquals(SearchResultType.SONG, multiToken.first().type)
+
+        val artistMatch = SearchEngine.search("mu", artists, albums, songs)
+        assertEquals(SearchResultType.ARTIST, artistMatch.first().type)
+        assertEquals("Muse", artistMatch.first().title)
+    }
+
+    @Test
+    fun searchEngine_singleCharMatchesStartingPrefixOnly() {
+        val songs = listOf(
+            sampleSong(1, "Starlight", "Muse", "Black Holes"),
+            sampleSong(2, "Shivers", "Ed Sheeran", "Equals"),
+            sampleSong(3, "Kiss", "Prince", "Parade"),
+            sampleSong(4, "The Scientist", "Coldplay", "Rush")
+        )
+        val albums = MusicRepository.buildAlbums(songs)
+        val artists = MusicRepository.buildArtists(albums, songs)
+
+        val singleS = SearchEngine.search("s", artists, albums, songs)
+        assertEquals(listOf("Shivers", "Starlight"), singleS.map { it.title })
+    }
+
+    @Test
+    fun searchEngine_findNextLetterIndex_jumpsForwardAndBackwardByGroup() {
+        val initials = listOf('A', 'A', 'B', 'M', 'M', 'M', 'S', 'S', 'Z')
+        // Forward jumps to the first entry of the next initial
+        assertEquals(2, SearchEngine.findNextLetterIndex(initials, 0, +1))
+        assertEquals(2, SearchEngine.findNextLetterIndex(initials, 1, +1))
+        assertEquals(3, SearchEngine.findNextLetterIndex(initials, 2, +1))
+        assertEquals(6, SearchEngine.findNextLetterIndex(initials, 4, +1))
+        assertEquals(8, SearchEngine.findNextLetterIndex(initials, 8, +1))
+
+        // Backward jumps to the first entry of the previous initial
+        assertEquals(0, SearchEngine.findNextLetterIndex(initials, 0, -1))
+        assertEquals(0, SearchEngine.findNextLetterIndex(initials, 2, -1))
+        assertEquals(3, SearchEngine.findNextLetterIndex(initials, 6, -1))
+        assertEquals(6, SearchEngine.findNextLetterIndex(initials, 8, -1))
+    }
+
+    private fun sampleSong(id: Long, title: String, artist: String, album: String) = Song(
+        id = id,
+        contentUri = "content://test/$id",
+        title = title,
+        artist = artist,
+        album = album,
+        albumId = id,
+        genre = "Electronic",
+        durationMs = 180_000L,
+        trackNumber = 1,
+        year = 2024,
+        dateAddedSec = id,
+        sizeBytes = 5_000_000L,
+        mimeType = "audio/mpeg",
+        formatLabel = "MP3",
+        bitrateKbps = 320,
+        sampleRateHz = 44100,
+        albumArtUri = null,
+        filePath = null
+    )
 }
